@@ -29,6 +29,7 @@ dist-ssr
 !.env.example
 
 # Sensitive Data, Backups, and Reports
+*.xml
 *.xlsx
 *.xls
 *.csv

@@ -13,7 +13,8 @@
 export const AUTH_SALT = 'ebike_gadai_salt_2026_';
 export const MAX_LOGIN_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 5 * 60 * 1000; // 5 menit (300 detik)
-export const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_UPLOAD_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB (Excel binary .xlsx/.xls)
+export const MAX_XML_UPLOAD_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB (XML laporan teks)
 
 const RATE_LIMIT_STORAGE_KEY = 'ebike_auth_rate_limit';
 const SECURITY_LOGS_STORAGE_KEY = 'ebike_security_audit_logs';
@@ -198,36 +199,39 @@ export function getSecurityAuditLogs() {
 }
 
 /**
- * 3. Validasi Unggahan File Excel (.xlsx / .xls dan Maksimal 5 MB)
+ * 3. Validasi Unggahan File Laporan (.xml hingga 50 MB, atau .xlsx / .xls maksimal 5 MB)
  */
 export function validateSpreadsheetFile(file) {
   if (!file) {
     return { valid: false, message: 'File tidak ditemukan.' };
   }
 
-  // 1. Validasi Ukuran (Maksimal 5 MB)
-  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
-    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
+  // 1. Validasi Ekstensi File
+  const fileName = String(file.name || '').toLowerCase();
+  const isXml = fileName.endsWith('.xml');
+  const isExcel = fileName.endsWith('.xlsx') || fileName.endsWith('.xls');
+
+  if (!isXml && !isExcel) {
     return {
       valid: false,
-      message: `Ukuran file (${sizeMb} MB) melebihi batas maksimal yang diizinkan (5 MB). Harap unggah file yang lebih kecil untuk mencegah kehabisan memori.`
+      message: 'Format file tidak diizinkan. Hanya file laporan XML (.xml) atau Excel (.xlsx / .xls) yang diperbolehkan.'
     };
   }
 
-  // 2. Validasi Ekstensi File
-  const fileName = String(file.name || '').toLowerCase();
-  const hasValidExt = fileName.endsWith('.xlsx') || fileName.endsWith('.xls');
-
-  if (!hasValidExt) {
+  // 2. Validasi Ukuran File sesuai format
+  const maxBytes = isXml ? MAX_XML_UPLOAD_SIZE_BYTES : MAX_UPLOAD_SIZE_BYTES;
+  const maxMbLabel = isXml ? '50 MB' : '5 MB';
+  if (file.size > maxBytes) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(2);
     return {
       valid: false,
-      message: 'Format file tidak diizinkan. Hanya file spreadsheet Excel (.xlsx atau .xls) yang diperbolehkan.'
+      message: `Ukuran file (${sizeMb} MB) melebihi batas maksimal yang diizinkan (${maxMbLabel}). Harap unggah file yang lebih kecil untuk mencegah kehabisan memori.`
     };
   }
 
   // 3. Validasi MIME Type jika tersedia
-  const fileType = String(file.type || '').toLowerCase();
-  const validMimes = [
+  const fileType = String(file.type || '').toLowerCase().split(';')[0].trim();
+  const validExcelMimes = [
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.ms-excel',
     'application/wps-office.xlsx',
@@ -237,15 +241,35 @@ export function validateSpreadsheetFile(file) {
     'application/octet-stream', // Sering dihasilkan oleh browser mobile WebKit
     '' // Fallback jika browser tidak mengisi MIME
   ];
+  const validXmlMimes = [
+    'text/xml',
+    'application/xml',
+    'application/xhtml+xml',
+    'text/plain',
+    'application/octet-stream',
+    ''
+  ];
 
-  if (fileType && !validMimes.includes(fileType)) {
+  const allowedMimes = isXml ? validXmlMimes : validExcelMimes;
+  if (fileType && !allowedMimes.includes(fileType)) {
     return {
       valid: false,
-      message: `MIME type file (${fileType}) tidak cocok dengan dokumen spreadsheet resmi.`
+      message: `MIME type file (${fileType}) tidak cocok dengan dokumen laporan ${isXml ? 'XML' : 'spreadsheet'} resmi.`
     };
   }
 
   return { valid: true };
+}
+
+export const validateReportFile = validateSpreadsheetFile;
+
+/**
+ * Perlindungan XXE (XML External Entity) sebelum pemindaian XML
+ */
+export function isSafeXmlContent(xmlText) {
+  if (typeof xmlText !== 'string') return false;
+  // Tolak <!DOCTYPE atau <!ENTITY di prolog/dokumen
+  return !/<!(?:DOCTYPE|ENTITY)\b/i.test(xmlText);
 }
 
 /**

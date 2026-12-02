@@ -312,8 +312,8 @@ export default function LaporanView({ units = [], onNotify, initialAction = null
         <button
           onClick={() => setIsSyncModalOpen(true)}
           className="w-11 h-11 min-w-[44px] min-h-[44px] rounded-xl bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 flex items-center justify-center shadow-xs active:scale-95 transition-all shrink-0"
-          title="Auto-Sync File Excel Transaksi & Buku Besar"
-          aria-label="Buka Modal Auto-Sync Excel"
+          title="Auto-Sync File XML / Excel Transaksi & Buku Besar"
+          aria-label="Buka Modal Auto-Sync XML dan Excel"
         >
           <UploadCloud className="w-5 h-5 text-sky-600 dark:text-sky-400" />
         </button>

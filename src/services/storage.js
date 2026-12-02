@@ -24,7 +24,8 @@ import {
   setLastSyncTime
 } from "./offlineQueue";
 
-const STORAGE_KEY = "ebike_gadai_units_real_v4";
+const STORAGE_KEY = "ebike_gadai_units_real_v5";
+const LEGACY_STORAGE_KEYS = ["ebike_gadai_units_real_v4"];
 const SLOTS_CAPACITY_KEY = "ebike_charger_slots_capacity";
 const BROADCAST_CHANNEL_NAME = "ebike_gadai_sync_channel";
 
@@ -114,6 +115,15 @@ const channel = typeof window !== "undefined" && "BroadcastChannel" in window
 export const SEED_UNITS = REAL_EXCEL_UNITS;
 
 export function getStoredUnits() {
+  // Bersihkan cache versi lama (v4 yang tercemar 143 baris) agar tidak menimpa data bersih 63 unit
+  LEGACY_STORAGE_KEYS.forEach((legacyKey) => {
+    try {
+      if (localStorage.getItem(legacyKey)) {
+        localStorage.removeItem(legacyKey);
+      }
+    } catch (e) {}
+  });
+
   const raw = localStorage.getItem(STORAGE_KEY);
   if (!raw) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(SEED_UNITS));
@@ -223,7 +233,39 @@ export function reconcileUnits(localUnits, remoteUnits) {
     }
   });
 
-  return merged;
+  // Deduplikasi sekunder berbasis kodeGadai (mencegah 2 baris untuk 1 nomor akad)
+  const dedupedByKode = [];
+  const kodeIndexMap = new Map();
+
+  for (const unit of merged) {
+    const cleanKode = String(unit?.kodeGadai || '').trim();
+    if (!cleanKode) {
+      dedupedByKode.push(unit);
+      continue;
+    }
+
+    if (!kodeIndexMap.has(cleanKode)) {
+      kodeIndexMap.set(cleanKode, dedupedByKode.length);
+      dedupedByKode.push(unit);
+    } else {
+      const existingIdx = kodeIndexMap.get(cleanKode);
+      const existing = dedupedByKode[existingIdx];
+      const existingPending = pendingUnitIds.has(existing.id);
+      const currentPending = pendingUnitIds.has(unit.id);
+
+      if (currentPending && !existingPending) {
+        dedupedByKode[existingIdx] = unit;
+      } else if (!existingPending) {
+        const existingTime = Number(existing.updatedAt) || 0;
+        const currentTime = Number(unit.updatedAt) || 0;
+        if (currentTime > existingTime) {
+          dedupedByKode[existingIdx] = unit;
+        }
+      }
+    }
+  }
+
+  return dedupedByKode;
 }
 
 export function saveStoredUnits(units, notifyBroadcast = true, mutationMeta = null) {
@@ -362,6 +404,8 @@ export function subscribeToStoreUpdates(callback) {
  * Operasi Data Terpusat
  */
 
+const VALID_STATUS_BARANG = ['AKTIF', 'LELANG', 'DITEBUS', 'TERJUAL_LELANG'];
+
 // 1. Tambah unit gadai baru
 export function createGadaiUnit(data) {
   const units = getStoredUnits();
@@ -375,9 +419,20 @@ export function createGadaiUnit(data) {
 
   const cleanLokasi = data.lokasi ? sanitizeText(data.lokasi).replace(/\s+/g, ' ').slice(0, 60) : '';
   const cleanPetugas = sanitizeText(data.petugas || 'Admin');
+  const rawStatus = String(data.statusBarang || 'AKTIF').trim().toUpperCase();
+  const validStatus = VALID_STATUS_BARANG.includes(rawStatus) ? rawStatus : 'AKTIF';
+
+  // Gunakan ID deterministik unit-${cleanKode} jika belum terpakai agar sinkron antar-perangkat
+  const deterministicId = `unit-${cleanKode}`;
+  const idTaken = units.some(u => u.id === deterministicId);
+  const unitId = idTaken
+    ? "unit-" + Date.now() + "-" + Math.floor(Math.random() * 1000)
+    : deterministicId;
+
+  const fallbackJt = Date.now() + (Number(data.jatuhTempoDays) || 30) * 24 * 60 * 60 * 1000;
 
   const newUnit = {
-    id: "unit-" + Date.now() + "-" + Math.floor(Math.random() * 1000),
+    id: unitId,
     kodeGadai: cleanKode,
     riwayatKodeGadai: [],
     merkSepeda: sanitizeText(data.merkSepeda),
@@ -395,14 +450,16 @@ export function createGadaiUnit(data) {
       petugas: cleanPetugas
     }] : [],
     chargeDurationMs: DEFAULT_CHARGE_DURATION_MS,
-    statusBarang: "AKTIF",
+    statusBarang: validStatus,
     statusCharger: "IDLE",
     chargeStartAt: null,
     chargeEndAt: null,
     queuedAt: null,
-    lastChargedAt: Date.now(),
-    jatuhTempoAt: Number(data.jatuhTempoAt) || (Date.now() + 30 * 24 * 60 * 60 * 1000),
-    hargaLelang: 0,
+    lastChargedAt: Number(data.lastChargedAt) || Date.now(),
+    jatuhTempoAt: Number(data.jatuhTempoAt) || fallbackJt,
+    hargaLelang: data.hargaLelang !== undefined
+      ? Number(data.hargaLelang) || 0
+      : (validStatus === 'LELANG' ? 2500000 : 0),
     updatedAt: Date.now(),
   };
 
@@ -751,7 +808,7 @@ export function normalizeHistoryEntry(entry, defaultKodeLama = '') {
 }
 
 // 6. Perpanjang Gadai (Mutasi Kode Gadai Baru & Sinkronisasi Real-Time)
-export function extendGadaiUnit(unitId, newKodeGadai, newJatuhTempoAt, catatanPerpanjangan = '') {
+export function extendGadaiUnit(unitId, newKodeGadai, newJatuhTempoAt, catatanPerpanjangan = '', targetStatus = 'AKTIF') {
   const units = getStoredUnits();
   const unit = units.find(u => u.id === unitId);
   if (!unit) return { success: false, message: "Unit tidak ditemukan." };
@@ -763,13 +820,20 @@ export function extendGadaiUnit(unitId, newKodeGadai, newJatuhTempoAt, catatanPe
     return { success: false, message: "Nomor gadai baru wajib berupa karakter alfanumerik / kode akad (contoh: 26_0037861)." };
   }
 
+  const oldCode = unit.kodeGadai;
+  if (cleanNewCode === oldCode) {
+    return { success: false, message: "Nomor gadai baru sama dengan nomor gadai saat ini." };
+  }
+
   // Cek apakah kode baru sudah dipakai di unit aktif lain
   const conflict = units.find(u => u.kodeGadai === cleanNewCode && u.id !== unitId && u.statusBarang !== 'DITEBUS' && u.statusBarang !== 'TERJUAL_LELANG');
   if (conflict) {
     return { success: false, message: `Nomor gadai ${cleanNewCode} sudah terdaftar pada unit lain!` };
   }
 
-  const oldCode = unit.kodeGadai;
+  const rawTargetStatus = String(targetStatus || 'AKTIF').trim().toUpperCase();
+  const nextStatus = VALID_STATUS_BARANG.includes(rawTargetStatus) ? rawTargetStatus : 'AKTIF';
+
   const oldHistory = Array.isArray(unit.riwayatKodeGadai) ? unit.riwayatKodeGadai : [];
 
   // Rekam riwayat perpanjangan berstruktur lengkap (kondisi fisik, baterai, & catatan)
@@ -789,7 +853,7 @@ export function extendGadaiUnit(unitId, newKodeGadai, newJatuhTempoAt, catatanPe
         kodeGadai: cleanNewCode,
         riwayatKodeGadai: [historyEntry, ...oldHistory],
         jatuhTempoAt: Number(newJatuhTempoAt) || (Date.now() + 30 * 24 * 60 * 60 * 1000),
-        statusBarang: 'AKTIF',
+        statusBarang: nextStatus,
         catatanMutasi: mutasiNote,
         catatanBaterai: unit.catatanBaterai || '',
         updatedAt: Date.now()
@@ -850,7 +914,7 @@ export function redeemGadaiUnit(unitId, notes = "") {
         ...u,
         statusCharger: 'CHARGING',
         chargeStartAt: now,
-        chargeEndAt: now + CHARGE_DURATION_MS,
+        chargeEndAt: now + DEFAULT_CHARGE_DURATION_MS,
         queuedAt: null,
         updatedAt: now
       };
@@ -925,7 +989,7 @@ export function markLelangSold(unitId, soldPrice, buyerInfo) {
         ...u,
         statusCharger: 'CHARGING',
         chargeStartAt: now,
-        chargeEndAt: now + CHARGE_DURATION_MS,
+        chargeEndAt: now + DEFAULT_CHARGE_DURATION_MS,
         queuedAt: null,
         updatedAt: now
       };
@@ -936,6 +1000,77 @@ export function markLelangSold(unitId, soldPrice, buyerInfo) {
   saveStoredUnits(updated, true, { action: 'MARK_LELANG_SOLD', unitId, payload: { soldPrice, buyerInfo } });
   playGentleBeep();
   return { success: true, message: `Unit lelang ${unit.kodeGadai} tercatat TERJUAL!` };
+}
+
+// 9b. Perbarui Status Unit dari Sinkronisasi Laporan (XML / Excel)
+export function updateUnitStatusFromSync(unitId, newStatus, meta = {}) {
+  const units = getStoredUnits();
+  const unit = units.find(u => u.id === unitId);
+  if (!unit) return { success: false, message: "Unit tidak ditemukan." };
+
+  const cleanStatus = String(newStatus || '').trim().toUpperCase();
+  if (!VALID_STATUS_BARANG.includes(cleanStatus)) {
+    return { success: false, message: `Status tidak valid: ${newStatus}` };
+  }
+
+  const isLeavingWarehouse = cleanStatus === 'DITEBUS' || cleanStatus === 'TERJUAL_LELANG';
+  const wasCharging = isLeavingWarehouse && unit.statusCharger === 'CHARGING';
+  const waitingUnits = wasCharging
+    ? sortWaitingQueue(units.filter(u => u.statusCharger === 'WAITING' && u.id !== unitId))
+    : [];
+  const nextUnitToCharge = waitingUnits.length > 0 ? waitingUnits[0] : null;
+
+  const now = Date.now();
+  const updated = units.map(u => {
+    if (u.id === unitId) {
+      const next = {
+        ...u,
+        statusBarang: cleanStatus,
+        updatedAt: now
+      };
+      if (Number(meta.jatuhTempoAt) > 0) {
+        next.jatuhTempoAt = Number(meta.jatuhTempoAt);
+      }
+      if (cleanStatus === 'LELANG' && (!u.hargaLelang || u.hargaLelang === 0)) {
+        next.hargaLelang = Number(meta.hargaLelang) || 2500000;
+      }
+      if (isLeavingWarehouse) {
+        next.statusCharger = 'IDLE';
+        next.chargeStartAt = null;
+        next.chargeEndAt = null;
+        next.queuedAt = null;
+        if (cleanStatus === 'DITEBUS' && !u.redeemedAt) {
+          next.redeemedAt = now;
+        }
+      }
+      if (meta.notes) {
+        next.catatanMutasi = sanitizeText(meta.notes);
+      }
+      return next;
+    }
+    if (nextUnitToCharge && u.id === nextUnitToCharge.id) {
+      return {
+        ...u,
+        statusCharger: 'CHARGING',
+        chargeStartAt: now,
+        chargeEndAt: now + DEFAULT_CHARGE_DURATION_MS,
+        queuedAt: null,
+        updatedAt: now
+      };
+    }
+    return u;
+  });
+
+  saveStoredUnits(updated, true, {
+    action: 'SYNC_STATUS_UPDATE',
+    unitId,
+    payload: { statusBarang: cleanStatus, ...meta }
+  });
+
+  return {
+    success: true,
+    message: `Status unit #${unit.kodeGadai} diperbarui ke ${cleanStatus}.`
+  };
 }
 
 // 10. Reset data ke Seed Data (bantuan debugging & demo)
